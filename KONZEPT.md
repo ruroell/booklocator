@@ -1,0 +1,176 @@
+# BookLocator — Konzept & Spezifikation (v0.1)
+
+> **Hinweis:** Diese Datei ist das führende Dokument. Eine englische Übersetzung
+> für internationale Mitwirkende liegt als [`CONCEPT.md`](CONCEPT.md) vor;
+> im Zweifel gilt die deutsche Fassung.
+
+Companion-App zu [Book Catalogue](https://github.com/eleybourn/Book-Catalogue):
+erfasst den physischen **Standort** von Büchern per ISBN-/QR-Scan.
+Titel und Cover werden **read-only** aus Book Catalogue gezogen (CSV-Import als Cache),
+nie zurückgeschrieben. Die eigene Mini-DB liegt in einem vom Nutzer gewählten Ordner
+(Cloud-Speicher, Syncthing, …) und aktualisiert sich beim App-Start selbstständig —
+angelehnt an das Ökosystem-Prinzip von KeePass (*eine DB, viele Companion-Tools*).
+
+Upstream-Feature-Request: [Book-Catalogue#940](https://github.com/eleybourn/Book-Catalogue/issues/940)
+(siehe auch #248, #383, #838).
+
+## 1. Ziele / Nicht-Ziele
+
+**Ziele**
+- ISBN + Standort erfassen, ändern, nachschlagen („Wo ist Buch X?")
+- Batch-Workflow: Standort einmal setzen → Serie von Buch-Scans
+- Titel/Cover-Anreicherung aus Book-Catalogue-CSV (read-only Cache)
+- DB-Datei im beliebigen Nutzer-Ordner (SAF), Auto-Reload bei Start/Resume
+- Desktop-Zugriff auf dieselbe Datei (sqlite3 / DB-Browser / CLI)
+
+**Nicht-Ziele**
+- Titeldaten bearbeiten (bleibt Book Catalogue überlassen)
+- Merge nebenläufiger Änderungen (Konflikt → Sicherungsdatei)
+- Eigene Cloud-Engine (Sync erledigt der Cloud-Client des Nutzers)
+
+**Annahme für den Anfang:** private Sammlung, i. d. R. ein Exemplar pro Titel.
+Das Datenmodell unterstützt aber von Anfang an mehrere Exemplare (vgl. Book-Catalogue#838).
+
+## 2. Datenmodell (SQLite, `buchorte.db`)
+
+Siehe [`schema.sql`](schema.sql). Kernpunkte:
+
+```sql
+PRAGMA journal_mode = DELETE;   -- WAL ist Cloud-Sync ungeeignet
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+-- schema_version, db_hash, geraete_id, letzter_bc_import, …
+
+CREATE TABLE standorte (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  name      TEXT NOT NULL UNIQUE,
+  eltern_id INTEGER REFERENCES standorte(id),   -- optional hierarchisch
+  qr_code   TEXT UNIQUE                          -- bookloc://standort/<id>
+);
+
+CREATE TABLE buecher (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  isbn         TEXT,                -- normalisiert, nur Ziffern; NULL bei Fallback
+  fallback_nr  INTEGER,             -- nur gefüllt wenn isbn IS NULL
+  exemplar_nr  INTEGER NOT NULL DEFAULT 1,
+  standort_id  INTEGER NOT NULL REFERENCES standorte(id),
+  letzter_scan DATETIME NOT NULL,
+  bc_uuid      TEXT,                -- Join-Schlüssel zu Book Catalogue
+  titel        TEXT,                -- Cache aus CSV-Import
+  autor        TEXT,
+  cover_datei  TEXT,
+  UNIQUE(isbn, exemplar_nr),
+  UNIQUE(fallback_nr)
+);
+CREATE INDEX idx_buecher_isbn ON buecher(isbn);
+
+CREATE TABLE scan_log (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  isbn        TEXT,
+  buch_id     INTEGER,
+  standort_id INTEGER NOT NULL,
+  zeitpunkt   DATETIME NOT NULL
+);
+```
+
+## 3. QR-/Scan-Kennung — Spezifikation (final)
+
+**Kanonischer QR-Inhalt (maschinenlesbar):**
+
+```
+bookloc://<isbn_normalisiert>/<exemplar_nr>
+```
+
+- `isbn_normalisiert`: **nur Ziffern** (ISBN-10/13, ohne Bindestriche) — identisch zur
+  EAN, damit QR-Scan und Barcode-Scan denselben Schlüssel erzeugen.
+- `exemplar_nr`: getrennt durch `/`, **startet konsequent bei 1** — auch beim einzigen
+  Exemplar. Kein „implizit 1", keine Sonderfälle im Parser.
+- Präfix `bookloc://` zur eindeutigen Zuordnung.
+
+**Bindestriche im Klartextaufdruck** (`ISBN 978-3-453-14697-7 · Exemplar 2`) dienen
+ausschließlich der menschlichen Lesbarkeit und werden **nie** geparst.
+
+**Scan-Erkennung (ein Scanner, kein Moduswechsel):**
+
+| Inhalt | Bedeutung |
+|---|---|
+| 1D-EAN (978/979) | ISBN, implizit `exemplar_nr = 1` — kein Sticker nötig |
+| `bookloc://<isbn>/<nr>` | Buch mit ISBN, Exemplar nr |
+| `bookloc://x/<nr>` | Fallback: Buch ohne ISBN, interne ID nr |
+| `bookloc://standort/<id>` | Standort-QR (Regal, Kiste, Karton) |
+
+**Etiketten:**
+
+| Etikett | QR-Inhalt | Klebt an |
+|---|---|---|
+| Standort | `bookloc://standort/7` (+ Klartext „Speicher · Regal 3") | Regal, Kiste, Karton, Raum |
+| Buch (nur wenn nötig) | `bookloc://9783453146977/1` | Buch ohne ISBN / Mehrfach-Exemplar |
+
+Bücher mit lesbarem EAN-Barcode brauchen **keinen** Sticker.
+
+## 4. Scan-Flows
+
+**Flow 1 — Batch (Standort-Preset):** aktiven Standort-Chip wählen („📍 Büro") →
+Serie von ISBN-Scans; jeder Scan = Zuordnung zum aktiven Standort.
+Kein aktiver Standort gesetzt → Warnung, keine stille Zuordnung.
+
+**Flow 2 — Standort-QR zuerst:** Standort-QR am Regal scannen → aktiver Standort
+wechselt → anschließend Bücher scannen. Gleiches Ziel wie Flow 1, nur schneller.
+
+**Flow 3 — Nachschlagen:** Buch-Barcode scannen (über „🔍 Buch suchen") →
+Anzeige von Titel, **aktuellen Standort** und letzter Bewegung (aus `scan_log`),
+ohne etwas zu ändern. Randfälle:
+
+| Fall | Anzeige |
+|---|---|
+| Standort gesetzt | Standort + letzte Bewegung |
+| Buch erfasst, nie gescannt | „Standort unbekannt — noch kein Scan" |
+| Buch nicht in DB | „Nicht erfasst" + ISBN zum Übernehmen (Anlage in Book Catalogue) |
+| Keine BC-Daten | Titel-los, trotzdem funktionsfähig |
+
+**Flow 4 — Standort-Detailansicht:** Standort-Chip antippen oder Standort-QR über
+„Was liegt hier?" → Liste aller Bücher am Standort (inkl. Unter-Standorte),
+sortierbar nach Titel / „ohne BC-Daten" / „zuletzt bewegt".
+Optional: Inventur-Modus (Liste gegen Realität abhaken; fehlende Bücher werden
+als „vermutlich nicht mehr hier" markiert, nicht gelöscht).
+
+## 5. Book-Catalogue-Anbindung (read-only)
+
+- Import des CSV-Exports (Admin → Export; enthält `book_uuid` + ISBN)
+- Import füllt nur Cache-Felder (`bc_uuid`, `titel`, `autor`, `cover_datei`)
+- Bücher ohne CSV-Treffer bleiben voll nutzbar (nur ohne Titel/Cover)
+
+**BC-Registrierungs-Hinweis** (pro Buch-Anzeige):
+
+| Situation | Kennzeichnung |
+|---|---|
+| `bc_uuid` vorhanden | normal ✅ |
+| Kein Treffer im BC-Cache, Cache aktuell | ⚠ „In Book Catalogue nicht registriert" + ISBN zum Übernehmen |
+| Cache veraltet | neutraler Hinweis „BC-Daten vom <Datum>" (kein falscher Alarm) |
+| Buch ohne ISBN (Fallback) | Hinweis nur, wenn auch im CSV kein Titel-Match |
+
+Voraussetzung für scharfe Warnung: `meta.letzter_bc_import` ist frisch.
+Bis dahin: neutral „ohne BC-Daten".
+
+**Ausblick:** automatisierter Export / read-only ContentProvider upstream
+angeregt (Book-Catalogue#940). Schließt auch „In BC anlegen"-Sprung mittelfristig ein.
+
+## 6. Sync & Dateihandling
+
+- Ordner per SAF (`ACTION_OPEN_DOCUMENT_TREE`), persistierbare URI-Berechtigung
+- Schreiben **atomar**: tmp-Datei → `rename`; nie direkt in die syncende Datei
+- `journal_mode=DELETE` (kein WAL)
+- Änderungserkennung: **SHA-256 über die Datei** (nicht `lastModified`),
+  gespeichert in `meta.db_hash`; Abgleich bei App-Start und `onResume`
+- Fremdänderung (anderes Gerät, `meta.geraete_id` weicht ab):
+  `buchorte.conflict-<ts>.db` anlegen, Nutzer informieren — kein Merge
+- Desktop-Zugriff: dieselbe Datei (sqlite3 / DB-Browser), gleiche Locking-Regel
+
+## 7. Meilensteine
+
+- **M1:** DB + SAF-Ordner + atomares Schreiben + Auto-Reload (SHA-256)
+- **M2:** ISBN-Scan (ML Kit/ZXing), Standort-Preset, Nachschlage-Ansicht (Flow 1, 3)
+- **M3:** Standort-QR generieren + Flow 2; scan_log-History
+- **M4:** CSV-Import (Cache-Anreicherung) + BC-Registrierungs-Hinweis
+- **M5 (optional):** Standort-Detailansicht/Inventur; CLI-Tool / Desktop-Ansicht
