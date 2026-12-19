@@ -1,5 +1,9 @@
 # BookLocator — Konzept & Spezifikation (v0.1)
 
+> **Hinweis:** Diese Datei ist das führende Dokument. Eine englische Übersetzung
+> für internationale Mitwirkende liegt als [`CONCEPT.md`](CONCEPT.md) vor;
+> im Zweifel gilt die deutsche Fassung.
+
 Companion-App zu [Book Catalogue](https://github.com/eleybourn/Book-Catalogue):
 erfasst den physischen **Standort** von Büchern per ISBN-/QR-Scan.
 Titel und Cover werden **read-only** aus Book Catalogue gezogen (CSV-Import als Cache),
