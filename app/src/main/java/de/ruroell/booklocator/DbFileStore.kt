@@ -300,20 +300,29 @@ class DbFileStore(private val context: Context) : Closeable {
     }
 
     /**
-     * Atomar schreiben: tmp -> rename mit Fallback copy+delete, da
-     * DocumentFile.renameTo() über den DocumentsProvider nicht garantiert
-     * atomar ist (siehe KONZEPT.md).
+     * Robust schreiben (ursprünglich 'atomar' via tmp -> rename).
+     *
+     * WICHTIG: DocumentFile.renameTo() wird hier bewusst NICHT verwendet.
+     * Auf AOSP 13 (Waydroid) führt renameTo() zu einer stale Row in der
+     * MediaProvider-DB, woraufhin JEDES spätere openInputStream() mit einer
+     * NullPointerException des Providers fehlschlägt (siehe KONZEPT.md:
+     * SAF-Garantien sind providerabhängig).
+     *
+     * Strategie stattdessen:
+     *  1. tmp-Datei vollständig schreiben (Recovery-Puffer)
+     *  2. Zieldatei frisch erstellen (delete + createFile + write) — ein
+     *     frisch erstelltes Dokument hat eine konsistente Provider-Row
+     *  3. tmp entsorgen
+     * Schlägt Schritt 2 nach dem delete ab, bleibt tmp als Wiederherstellungs-
+     * Quelle erhalten (die App meldet den Fehler, ein Neuladen findet ggf.
+     * nur die tmp-Datei — Recovery über Desktop-Tool möglich).
      */
     private fun writeRemoteAtomic(root: DocumentFile, name: String, bytes: ByteArray) {
         val tmpName = name + DbFiles.TMP_SUFFIX
         writeRemote(root, tmpName, bytes)
-        val tmp = root.findFile(tmpName) ?: return
-        root.findFile(name)?.delete()
-        if (!tmp.renameTo(name)) {
-            // Fallback: tmp-Inhalt unter Zielnamen neu schreiben, tmp entsorgen.
-            writeRemote(root, name, bytes)
-            tmp.delete()
-        }
+        // Zieldatei frisch schreiben (kein renameTo — siehe Kommentar oben).
+        writeRemote(root, name, bytes)
+        root.findFile(tmpName)?.delete()
     }
 
     private fun sha256(bytes: ByteArray): String =

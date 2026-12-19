@@ -75,7 +75,14 @@ fun MainScreen() {
                 try {
                     block()
                 } catch (e: Exception) {
-                    "FEHLER: ${e.message}"
+                    // Voller Stacktrace ins Logcat (adb logcat -s BookLocator)
+                    android.util.Log.e(
+                        "BookLocator",
+                        "DB-Operation fehlgeschlagen: ${e::class.java.simpleName}",
+                        e
+                    )
+                    "FEHLER: ${e::class.java.simpleName}" +
+                        (e.message?.let { ": $it" } ?: " (keine Meldung — Details: logcat -s BookLocator)")
                 }
             }
             status = result
