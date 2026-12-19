@@ -77,7 +77,7 @@ CREATE TABLE scan_log (                 -- schema.sql is the authoritative sourc
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   buch_id     INTEGER NOT NULL,
   standort_id INTEGER NOT NULL,
-  zeitpunkt   DATETIME NOT NULL
+  zeitpunkt   DATETIME NOT NULL    -- ISO-8601 UTC: YYYY-MM-DDTHH:MM:SSZ
 );
 ```
 
@@ -116,6 +116,12 @@ for human readability and are **never** parsed.
 | Book (only if needed) | `bookloc://9783453146977/1` | book without ISBN / multiple copies |
 
 Books with a readable EAN barcode do **not** need a sticker.
+
+**Multiple copies without ISBN:** A fallback entry identifies the physical
+item directly (`fallback_nr` *is* the physical label); `exemplar_nr` always
+stays 1 for fallback books. Multiple copies of the same ISBN-less title =
+multiple fallback entries with their own labels — deliberately no grouping,
+since without ISBN no reliable title key exists.
 
 ## 4. Scan Flows
 
@@ -159,6 +165,17 @@ flagged as "probably no longer here", not deleted).
 | Book without ISBN (fallback) | hint only if the CSV also has no title match |
 
 Prerequisite for a hard warning: `meta.letzter_bc_import` is fresh enough.
+
+**Concrete BC cache rules:**
+
+- **Freshness threshold:** the cache counts as current while `letzter_bc_import`
+  is at most **30 days** old (configurable). Beyond that: neutral "BC data from
+  <date>" hint, no "not registered" warning.
+- **Re-import semantics (idempotent):** the CSV import always overwrites the
+  cache fields (`bc_uuid`, `titel`, `autor`, `cover_datei`) completely. Cache
+  fields are derived data and are never manually editable in the app — manual
+  "cleanups" of cache fields are not a supported workflow and are overwritten
+  by the next import. Location data is never affected.
 Until then: neutral "no BC data".
 
 **Outlook:** automated export / read-only ContentProvider suggested upstream
@@ -175,12 +192,21 @@ Until then: neutral "no BC data".
 - Change detection: **SHA-256 over the file** (not `lastModified`),
   stored in the **sidecar file `buchorte.db.sha256`** next to the database
   (same folder, same sync — a self-hash in `meta` is impossible);
-  compared on app start and `onResume`
+  compared on app start and `onResume`.
+  **Hardening:** sync clients never deliver DB and sidecar as an atomic pair —
+  the hash is only a *hint*; debounce briefly after `onResume` (e.g. 2 s),
+  run `PRAGMA integrity_check` before accepting a changed file and on mismatch
+  ignore it / re-check later. Clean up orphaned `.tmp` files after every write
 - External change (different device, `meta.geraete_id` differs):
   attribution via the generation counter `meta.schreib_version` (+1 per
-  write, comparable in both directions); on conflict: create
-  `buchorte.conflict-<ts>.db`, inform the user — no merging
-- Desktop access: same file (sqlite3 / DB browser), same locking rule
+  write). **Divergence detection:** equal counter with a different file hash =
+  parallel writes on the same base generation (offline conflict) → create
+  `buchorte.conflict-<ts>.db`, inform the user — no merging. (An additional
+  `write_uuid` is unnecessary: counter + hash already identify this case.)
+- Desktop access: same file (sqlite3 / DB browser), same locking rule.
+  **Usage model: single-user** — no distributed locking across cloud folders;
+  simultaneous write access is unsupported and results in the conflict copy
+  described above
 
 ## 7. Milestones
 
