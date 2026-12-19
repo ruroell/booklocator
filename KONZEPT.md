@@ -1,4 +1,4 @@
-# BookLocator — Konzept & Spezifikation (v0.1)
+# BookLocator — Konzept & Spezifikation (v0.2)
 
 > **Hinweis:** Diese Datei ist das führende Dokument. Eine englische Übersetzung
 > für internationale Mitwirkende liegt als [`CONCEPT.md`](CONCEPT.md) vor;
@@ -40,18 +40,21 @@ PRAGMA journal_mode = DELETE;   -- WAL ist Cloud-Sync ungeeignet
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
--- schema_version, db_hash, geraete_id, letzter_bc_import, …
+-- schema_version, schreib_version (Generation-Counter), geraete_id,
+-- letzter_bc_import, …
+-- NICHT hier: db_hash — der Datei-Hash liegt in der Sidecar-Datei
+-- 'buchorte.db.sha256' neben der DB (Self-Hash ist unmöglich).
 
 CREATE TABLE standorte (
   id        INTEGER PRIMARY KEY AUTOINCREMENT,
-  name      TEXT NOT NULL UNIQUE,
+  name      TEXT NOT NULL,                 -- eindeutig pro Elterneintrag
   eltern_id INTEGER REFERENCES standorte(id),   -- optional hierarchisch
   qr_code   TEXT UNIQUE                          -- bookloc://standort/<id>
 );
 
 CREATE TABLE buecher (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  isbn         TEXT,                -- normalisiert, nur Ziffern; NULL bei Fallback
+  isbn         TEXT,                -- ISBN-13, nur Ziffern; NULL bei Fallback
   fallback_nr  INTEGER,             -- nur gefüllt wenn isbn IS NULL
   exemplar_nr  INTEGER NOT NULL DEFAULT 1,
   standort_id  INTEGER NOT NULL REFERENCES standorte(id),
@@ -61,14 +64,16 @@ CREATE TABLE buecher (
   autor        TEXT,
   cover_datei  TEXT,
   UNIQUE(isbn, exemplar_nr),
-  UNIQUE(fallback_nr)
+  UNIQUE(fallback_nr),
+  CHECK (exemplar_nr >= 1),
+  CHECK ((isbn IS NOT NULL AND fallback_nr IS NULL)
+      OR (isbn IS NULL AND fallback_nr IS NOT NULL))
 );
 CREATE INDEX idx_buecher_isbn ON buecher(isbn);
 
-CREATE TABLE scan_log (
+CREATE TABLE scan_log (             -- schema.sql ist verbindliche Quelle
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  isbn        TEXT,
-  buch_id     INTEGER,
+  buch_id     INTEGER NOT NULL REFERENCES buecher(id),
   standort_id INTEGER NOT NULL,
   zeitpunkt   DATETIME NOT NULL
 );
@@ -82,8 +87,7 @@ CREATE TABLE scan_log (
 bookloc://<isbn_normalisiert>/<exemplar_nr>
 ```
 
-- `isbn_normalisiert`: **nur Ziffern** (ISBN-10/13, ohne Bindestriche) — identisch zur
-  EAN, damit QR-Scan und Barcode-Scan denselben Schlüssel erzeugen.
+- `isbn_normalisiert`: **nur Ziffern**, als **ISBN-13** — ISBN-10-Eingaben (auch mit Prüfziffer `X`) werden bei der Erfassung auf ISBN-13 konvertiert, QR-Scan, EAN-Scan und CSV-Import erzeugen damit denselben Schlüssel.
 - `exemplar_nr`: getrennt durch `/`, **startet konsequent bei 1** — auch beim einzigen
   Exemplar. Kein „implizit 1", keine Sonderfälle im Parser.
 - Präfix `bookloc://` zur eindeutigen Zuordnung.
@@ -159,11 +163,18 @@ angeregt (Book-Catalogue#940). Schließt auch „In BC anlegen"-Sprung mittelfri
 ## 6. Sync & Dateihandling
 
 - Ordner per SAF (`ACTION_OPEN_DOCUMENT_TREE`), persistierbare URI-Berechtigung
-- Schreiben **atomar**: tmp-Datei → `rename`; nie direkt in die syncende Datei
+- Schreiben **atomar**: tmp-Datei → `rename`; nie direkt in die syncende Datei.
+  Hinweis: `DocumentFile.renameTo()` ist über den DocumentsProvider **nicht
+  garantiert atomar** — Fallback-Kette `renameTo` → copy+delete; Verhalten pro
+  Provider (Nextcloud, Drive, Syncthing) in M1-Tests prüfen
 - `journal_mode=DELETE` (kein WAL)
 - Änderungserkennung: **SHA-256 über die Datei** (nicht `lastModified`),
-  gespeichert in `meta.db_hash`; Abgleich bei App-Start und `onResume`
+  gespeichert in der **Sidecar-Datei `buchorte.db.sha256`** neben der DB
+  (gleicher Ordner, gleicher Sync — ein Self-Hash in `meta` ist unmöglich);
+  Abgleich bei App-Start und `onResume`
 - Fremdänderung (anderes Gerät, `meta.geraete_id` weicht ab):
+  Zuordnung über den Generation-Counter `meta.schreib_version` (+1 pro
+  Schreibvorgang, in beide Richtungen vergleichbar); bei Konflikt:
   `buchorte.conflict-<ts>.db` anlegen, Nutzer informieren — kein Merge
 - Desktop-Zugriff: dieselbe Datei (sqlite3 / DB-Browser), gleiche Locking-Regel
 

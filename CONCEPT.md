@@ -1,4 +1,4 @@
-# BookLocator — Concept & Specification (v0.1)
+# BookLocator — Concept & Specification (v0.2)
 
 > **Note:** The German version `KONZEPT.md` is the authoritative document.
 > This is a translation for international contributors; in case of doubt,
@@ -42,18 +42,21 @@ PRAGMA journal_mode = DELETE;   -- WAL is unsuitable for cloud sync
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
--- schema_version, db_hash, geraete_id (device id), letzter_bc_import, …
+-- schema_version, schreib_version (generation counter), geraete_id (device id),
+-- letzter_bc_import, …
+-- NOT here: db_hash — the file hash lives in the sidecar file
+-- 'buchorte.db.sha256' next to the database (a self-hash is impossible).
 
 CREATE TABLE standorte (                -- locations
   id        INTEGER PRIMARY KEY AUTOINCREMENT,
-  name      TEXT NOT NULL UNIQUE,
+  name      TEXT NOT NULL,             -- unique per parent entry
   eltern_id INTEGER REFERENCES standorte(id),   -- optional hierarchy
   qr_code   TEXT UNIQUE                          -- bookloc://standort/<id>
 );
 
 CREATE TABLE buecher (                   -- books
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  isbn         TEXT,                -- normalized, digits only; NULL => fallback
+  isbn         TEXT,                -- ISBN-13, digits only; NULL => fallback
   fallback_nr  INTEGER,             -- only set when isbn IS NULL
   exemplar_nr  INTEGER NOT NULL DEFAULT 1,
   standort_id  INTEGER NOT NULL REFERENCES standorte(id),
@@ -63,14 +66,16 @@ CREATE TABLE buecher (                   -- books
   autor        TEXT,
   cover_datei  TEXT,
   UNIQUE(isbn, exemplar_nr),
-  UNIQUE(fallback_nr)
+  UNIQUE(fallback_nr),
+  CHECK (exemplar_nr >= 1),
+  CHECK ((isbn IS NOT NULL AND fallback_nr IS NULL)
+      OR (isbn IS NULL AND fallback_nr IS NOT NULL))
 );
 CREATE INDEX idx_buecher_isbn ON buecher(isbn);
 
-CREATE TABLE scan_log (                 -- history of every assignment
+CREATE TABLE scan_log (                 -- schema.sql is the authoritative source
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  isbn        TEXT,
-  buch_id     INTEGER,
+  buch_id     INTEGER NOT NULL,
   standort_id INTEGER NOT NULL,
   zeitpunkt   DATETIME NOT NULL
 );
@@ -84,8 +89,9 @@ CREATE TABLE scan_log (                 -- history of every assignment
 bookloc://<isbn_normalized>/<copy_number>
 ```
 
-- `isbn_normalized`: **digits only** (ISBN-10/13, no hyphens) — identical to the
-  EAN, so QR scan and barcode scan produce the same key.
+- `isbn_normalized`: **digits only**, as **ISBN-13** — ISBN-10 input (including
+  the `X` check digit) is converted to ISBN-13 on capture, so QR scan, EAN scan
+  and CSV import all produce the same key.
 - `copy_number`: separated by `/`, **consistently starts at 1** — even for a
   single copy. No "implicit 1", no special cases in the parser.
 - The `bookloc://` prefix ensures unambiguous attribution.
@@ -162,12 +168,18 @@ Until then: neutral "no BC data".
 
 - Folder via SAF (`ACTION_OPEN_DOCUMENT_TREE`), persistable URI permission
 - **Atomic writes**: tmp file → `rename`; never write directly into the
-  syncing file
+  syncing file. Note: `DocumentFile.renameTo()` via the DocumentsProvider is
+  **not guaranteed to be atomic** — fallback chain `renameTo` → copy+delete;
+  verify behavior per provider (Nextcloud, Drive, Syncthing) in M1 tests
 - `journal_mode=DELETE` (no WAL)
 - Change detection: **SHA-256 over the file** (not `lastModified`),
-  stored in `meta.db_hash`; compared on app start and `onResume`
+  stored in the **sidecar file `buchorte.db.sha256`** next to the database
+  (same folder, same sync — a self-hash in `meta` is impossible);
+  compared on app start and `onResume`
 - External change (different device, `meta.geraete_id` differs):
-  create `buchorte.conflict-<ts>.db`, inform the user — no merging
+  attribution via the generation counter `meta.schreib_version` (+1 per
+  write, comparable in both directions); on conflict: create
+  `buchorte.conflict-<ts>.db`, inform the user — no merging
 - Desktop access: same file (sqlite3 / DB browser), same locking rule
 
 ## 7. Milestones
