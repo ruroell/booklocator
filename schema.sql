@@ -11,6 +11,10 @@
 PRAGMA journal_mode = DELETE;
 PRAGMA foreign_keys = ON;
 
+-- Zeitstempel-Konvention: SQLite erzwingt kein Format; die App schreibt
+-- DATETIME-Felder konsequent als ISO-8601 UTC: 'YYYY-MM-DDTHH:MM:SSZ'.
+-- (Sortierbar als String, zeitzonenstabil für Export/Import.)
+
 -- ---------------------------------------------------------------- meta --
 -- Konvention (verbindlich, siehe KONZEPT.md):
 --   schema_version  : z.B. "2"
@@ -27,7 +31,7 @@ CREATE TABLE IF NOT EXISTS meta (
   value TEXT
 );
 
-INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '2');
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '3');
 INSERT OR IGNORE INTO meta (key, value) VALUES ('schreib_version', '0');
 
 -- ----------------------------------------------------------- standorte --
@@ -36,7 +40,7 @@ INSERT OR IGNORE INTO meta (key, value) VALUES ('schreib_version', '0');
 CREATE TABLE IF NOT EXISTS standorte (
   id        INTEGER PRIMARY KEY AUTOINCREMENT,
   name      TEXT NOT NULL,
-  eltern_id INTEGER REFERENCES standorte(id),
+  eltern_id INTEGER REFERENCES standorte(id) ON DELETE RESTRICT,
   qr_code   TEXT UNIQUE                          -- 'bookloc://standort/<id>'
 );
 
@@ -55,7 +59,7 @@ CREATE TABLE IF NOT EXISTS buecher (
   isbn         TEXT,                             -- ISBN-13, nur Ziffern; NULL => fallback_nr
   fallback_nr  INTEGER,                          -- nur gefüllt wenn isbn IS NULL
   exemplar_nr  INTEGER NOT NULL DEFAULT 1,       -- startet konsequent bei 1
-  standort_id  INTEGER NOT NULL REFERENCES standorte(id),
+  standort_id  INTEGER NOT NULL REFERENCES standorte(id) ON DELETE RESTRICT,
   letzter_scan DATETIME NOT NULL,
   -- Anreicherungs-Cache aus Book-Catalogue-CSV (read-only, optional):
   bc_uuid      TEXT,                             -- book_uuid aus dem CSV-Export
@@ -79,12 +83,14 @@ CREATE INDEX IF NOT EXISTS idx_buecher_standort ON buecher(standort_id);
 -- ein legacy `isbn`-Feld gibt es bewusst nicht).
 CREATE TABLE IF NOT EXISTS scan_log (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  buch_id     INTEGER NOT NULL REFERENCES buecher(id),
-  standort_id INTEGER NOT NULL REFERENCES standorte(id),
+  buch_id     INTEGER NOT NULL REFERENCES buecher(id) ON DELETE RESTRICT,
+  standort_id INTEGER NOT NULL REFERENCES standorte(id) ON DELETE RESTRICT,
   zeitpunkt   DATETIME NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_scan_log_buch ON scan_log(buch_id);
+CREATE INDEX IF NOT EXISTS idx_scan_log_standort_zeit
+  ON scan_log(standort_id, zeitpunkt);   -- "zuletzt bewegt"-Abfragen
 
 -- --------------------------------------------------------------- views --
 -- "Wo liegt welches Buch?" inkl. Standortname.

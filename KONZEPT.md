@@ -74,8 +74,8 @@ CREATE INDEX idx_buecher_isbn ON buecher(isbn);
 CREATE TABLE scan_log (             -- schema.sql ist verbindliche Quelle
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   buch_id     INTEGER NOT NULL REFERENCES buecher(id),
-  standort_id INTEGER NOT NULL,
-  zeitpunkt   DATETIME NOT NULL
+  standort_id INTEGER NOT NULL REFERENCES standorte(id),
+  zeitpunkt   DATETIME NOT NULL    -- ISO-8601 UTC: YYYY-MM-DDTHH:MM:SSZ
 );
 ```
 
@@ -112,6 +112,12 @@ ausschließlich der menschlichen Lesbarkeit und werden **nie** geparst.
 | Buch (nur wenn nötig) | `bookloc://9783453146977/1` | Buch ohne ISBN / Mehrfach-Exemplar |
 
 Bücher mit lesbarem EAN-Barcode brauchen **keinen** Sticker.
+
+**Mehrfachexemplare ohne ISBN:** Ein Fallback-Eintrag identifiziert direkt das
+physische Stück (`fallback_nr` ist das physische Etikett), `exemplar_nr`
+bleibt bei Fallback-Büchern immer 1. Mehrere Exemplare desselben ISBN-losen
+Titels = mehrere Fallback-Einträge mit eigenen Etiketten — es gibt bewusst keine
+Gruppierung, da ohne ISBN kein verlässlicher Titel-Schlüssel existiert.
 
 ## 4. Scan-Flows
 
@@ -155,6 +161,17 @@ als „vermutlich nicht mehr hier" markiert, nicht gelöscht).
 | Buch ohne ISBN (Fallback) | Hinweis nur, wenn auch im CSV kein Titel-Match |
 
 Voraussetzung für scharfe Warnung: `meta.letzter_bc_import` ist frisch.
+
+**Konkrete Regeln für den BC-Cache:**
+
+- **Aktualitätsschwelle:** Der Cache gilt als aktuell, wenn `letzter_bc_import`
+  nicht älter als **30 Tage** ist (konfigurierbar). Danach: neutraler
+  "BC-Daten vom <Datum>"-Hinweis, keine "nicht registriert"-Warnung.
+- **Re-Import-Semantik (idempotent):** Der CSV-Import überschreibt die
+  Cache-Felder (`bc_uuid`, `titel`, `autor`, `cover_datei`) **immer komplett**.
+  Cache-Felder sind abgeleitete Daten und in der App nicht manuell editierbar —
+  manuelle "Bereinigungen" an Cache-Feldern sind nicht vorgesehen und werden
+  beim nächsten Import weggeschrieben. Standortdaten sind nie betroffen.
 Bis dahin: neutral „ohne BC-Daten".
 
 **Ausblick:** automatisierter Export / read-only ContentProvider upstream
@@ -171,12 +188,23 @@ angeregt (Book-Catalogue#940). Schließt auch „In BC anlegen"-Sprung mittelfri
 - Änderungserkennung: **SHA-256 über die Datei** (nicht `lastModified`),
   gespeichert in der **Sidecar-Datei `buchorte.db.sha256`** neben der DB
   (gleicher Ordner, gleicher Sync — ein Self-Hash in `meta` ist unmöglich);
-  Abgleich bei App-Start und `onResume`
+  Abgleich bei App-Start und `onResume`.
+  **Härtung:** Sync-Clients liefern DB und Sidecar nie als atomares Paar —
+  der Hash ist nur ein *Hinweis*; nach `onResume` kurz debouncen (z. B. 2 s),
+  vor dem Übernehmen einer veränderten Datei `PRAGMA integrity_check`
+  laufen lassen und bei Mismatch die Datei ignorieren/später erneut prüfen.
+  Verwaiste `.tmp`-Dateien nach jedem Schreibvorgang aufräumen
 - Fremdänderung (anderes Gerät, `meta.geraete_id` weicht ab):
   Zuordnung über den Generation-Counter `meta.schreib_version` (+1 pro
-  Schreibvorgang, in beide Richtungen vergleichbar); bei Konflikt:
-  `buchorte.conflict-<ts>.db` anlegen, Nutzer informieren — kein Merge
-- Desktop-Zugriff: dieselbe Datei (sqlite3 / DB-Browser), gleiche Locking-Regel
+  Schreibvorgang). **Divergenz-Erkennung:** Gleicher Zählerstand bei
+  unterschiedlichem Datei-Hash = parallele Schreibvorgänge auf derselben
+  Basis-Generation (Offline-Konflikt) → `buchorte.conflict-<ts>.db` anlegen,
+  Nutzer informieren — kein Merge. (Ein zusätzliches `write_uuid` ist nicht
+  nötig: Zähler + Hash schließen den Fall bereits eindeutig auf.)
+- Desktop-Zugriff: dieselbe Datei (sqlite3 / DB-Browser), gleiche Locking-Regel.
+  **Nutzungsmodell: einzelnutzend** — kein verteiltes Locking über Cloud-Ordner;
+  gleichzeitiger Schreibzugriff wird nicht unterstützt und führt zur
+  Konfliktkopie (siehe oben)
 
 ## 7. Meilensteine
 
