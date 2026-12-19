@@ -134,7 +134,7 @@ class DbFileStore(private val context: Context) : Closeable {
 
     /** Aus dem SAF-Picker gelieferte URI übernehmen (persistierbar machen). */
     fun adoptFolder(uri: Uri): Boolean {
-        return try {
+        try {
             context.contentResolver.takePersistableUriPermission(
                 uri,
                 android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
@@ -143,10 +143,9 @@ class DbFileStore(private val context: Context) : Closeable {
         } catch (_: SecurityException) {
             // Manche Provider erlauben keine persistierbare Permission; die URI
             // funktioniert für diese Session trotzdem.
-            true
-        }.also {
-            prefs.edit().putString("root_uri", uri.toString()).apply()
         }
+        prefs.edit().putString("root_uri", uri.toString()).apply()
+        return true
     }
 
     private fun rootDir(): DocumentFile? =
